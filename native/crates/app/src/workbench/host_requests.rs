@@ -481,12 +481,18 @@ impl Workbench {
             return Err(serialized_error(&format!("Unable to resolve resource {scheme}:{}", path.display())));
         }
         self.marked_text = None;
+        // editorOptions.ts applyTextEditorOptions: `selectionSource ?? TextEditorSelectionSource.NAVIGATION`.
+        let source = options["selectionSource"].as_str().unwrap_or("code.navigation");
+        let (mut moved, mut scrolled, mut at_start) = (false, false, true);
         if !options["selection"].is_null() {
             let viewport = self.editors.viewport;
             let editor = self.editors.active_mut().expect("just shown");
             let (start, end) = selection_range(editor, &options["selection"]);
+            let before = (editor.selections.clone(), editor.scroll);
             editor.move_to(start, false);
             editor.move_to(end, true);
+            moved = editor.selections != before.0;
+            at_start = end == Position::new(0, 0);
             // editorOptions.ts applyTextEditorOptions: `TextEditorSelectionRevealType`, the center without one.
             let reveal = match options["selectionRevealType"].as_u64() {
                 Some(1) => VerticalReveal::CenterIfOutsideViewport,
@@ -495,11 +501,24 @@ impl Workbench {
                 _ => VerticalReveal::Center,
             };
             editor.reveal_range(start, end, reveal, viewport);
+            scrolled = editor.scroll != before.1;
         }
         if options["preserveFocus"] != json!(true) {
             window.focus(&self.editor_focus, cx);
         }
+        // historyService.ts hears the selection before the active editor changes, so a jump records its origin. The
+        // cursor of another file moves from its start (textFileEditor.ts `setInput`), also when it was there before.
+        if moved || !at_start && self.navigation_editor_changed() {
+            self.record_opened_selection(crate::navigation::Reason::of_source(source));
+        }
         self.editors_changed(cx);
+        if moved {
+            // The host and the editor's listeners hear the move once `editors_changed` told them the editor.
+            self.cursor_position_changed(Cursor { moved, source, reveal: Reveal::Nothing }, cx);
+        }
+        if scrolled {
+            self.editor_scrolled(cx);
+        }
         Ok(json!(snapshot_id(self.editors.active().expect("just shown"))))
     }
 
@@ -507,27 +526,48 @@ impl Workbench {
     /// `api_open_editor` of a resource no model holds yet and no file is: its text comes from the extension host's
     /// content or file system provider first (textFileEditorModel.ts reads through `fileService`).
     pub(super) fn api_open_editor_resolving(&mut self, args: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let unresolved = match uri_parts(args.first().unwrap_or(&Value::Null)) {
-            Ok((scheme, path)) => !matches!(scheme, "file" | "untitled" | "command") && self.editors.model(scheme, &path).is_none(),
-            Err(_) => false,
-        };
-        if !unresolved {
+        if !self.needs_host_text(args.first().unwrap_or(&Value::Null)) {
             return Outcome::Ready(self.api_open_editor(&args, window, cx));
         }
-        let content = self.host.call("workbench", "resolveTextContent", vec![args[0].clone()]);
         let (sender, receiver) = futures::channel::oneshot::channel();
+        let resource = args[0].clone();
+        self.with_host_text(resource, window, cx, move |workbench, window, cx| drop(sender.send(workbench.api_open_editor(&args, window, cx))));
+        Outcome::Pending(receiver)
+    }
+
+    /// Whether `try_show_text_document` needs the resource's text from the extension host first: no model holds it,
+    /// and it is not a file, an untitled document or the layout settings, which the workbench reads itself.
+    pub(super) fn needs_host_text(&self, resource: &Value) -> bool {
+        match uri_parts(resource) {
+            Ok((scheme, path)) => !matches!(scheme, "file" | "untitled" | "command" | crate::notebook::CELL_SCHEME | config::service::layout::LAYOUT_SETTINGS_SCHEME) && !on_disk(scheme) && self.editors.model(scheme, &path).is_none(),
+            Err(_) => false,
+        }
+    }
+
+    /// `ITextModelService.createModelReference` before `then`: a resource that `needs_host_text` gets its model from
+    /// the scheme's content provider, else its file system provider, on the session thread (rscode#1150). A resource
+    /// the workbench resolves itself runs `then` now. A provider that fails leaves no model, so `then` shows the error
+    /// `try_show_text_document` gives for it.
+    pub(super) fn with_host_text(&mut self, resource: Value, window: &mut Window, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static) {
+        if !self.needs_host_text(&resource) {
+            return then(self, window, cx);
+        }
+        let content = self.host.call("workbench", "resolveTextContent", vec![resource.clone()]);
         cx.spawn_in(window, async move |workbench, cx| {
             let content = content.await.ok().and_then(Result::ok);
-            let result = workbench.update_in(cx, |workbench, window, cx| {
-                if let Some(content) = content {
-                    workbench.try_open_document(&args[0], &Value::Null, &content, false, cx)?;
-                }
-                workbench.api_open_editor(&args, window, cx)
-            });
-            drop(sender.send(result.unwrap_or_else(|_| Err(serialized_error("Canceled")))));
+            workbench
+                .update_in(cx, |workbench, window, cx| {
+                    // Another open may have made the model meanwhile.
+                    if let Some(content) = content.filter(|_| workbench.needs_host_text(&resource))
+                        && let Err(error) = workbench.try_open_document(&resource, &Value::Null, &content, false, cx)
+                    {
+                        eprintln!("[Text Model] cannot open {resource}: {error}");
+                    }
+                    then(workbench, window, cx);
+                })
+                .ok();
         })
         .detach();
-        Outcome::Pending(receiver)
     }
 
     pub(super) fn api_open_editor(&mut self, args: &[Value], window: &mut Window, cx: &mut Context<Self>) -> HostResult {
