@@ -165,7 +165,8 @@ pub struct ShownMarker<'a> {
     pub index: usize,
     pub marker: &'a Arc<Marker>,
     pub highlights: Highlights,
-    pub related: Vec<(&'a Value, Highlights)>,
+    /// The related information the filter keeps, each with its index in the marker's own list.
+    pub related: Vec<(usize, &'a Value, Highlights)>,
 }
 
 /// markersTreeViewer.ts `Filter` over the tree: a resource shows when the filter keeps it or one of its markers; a
@@ -185,12 +186,13 @@ pub fn filter_resources<'a>(resources: &'a [ResourceMarkers], options: &FilterOp
             if marker_visibility == Visibility::Hidden {
                 continue;
             }
-            let related: Vec<(&Value, Highlights)> = related_information(marker)
+            let related: Vec<(usize, &Value, Highlights)> = related_information(marker)
                 .iter()
-                .filter_map(|related| {
+                .enumerate()
+                .filter_map(|(index, related)| {
                     let basename = related_basename(related);
                     let (visibility, highlights) = filter_related(options, &basename, related["message"].as_str().unwrap_or_default(), marker_visibility);
-                    (visibility == Visibility::Visible).then_some((related, highlights))
+                    (visibility == Visibility::Visible).then_some((index, related, highlights))
                 })
                 .collect();
             if marker_visibility == Visibility::Visible || !related.is_empty() {
@@ -490,7 +492,7 @@ impl Workbench {
             for marker in &resource.markers {
                 rows.push(Row::Marker(uri.clone(), marker.index));
                 if !self.problems.collapsed_markers.contains(&(uri.clone(), marker.index)) {
-                    rows.extend((0..marker.related.len()).map(|related| Row::Related(uri.clone(), marker.index, related)));
+                    rows.extend(marker.related.iter().map(|(related, ..)| Row::Related(uri.clone(), marker.index, *related)));
                 }
             }
         }
@@ -855,7 +857,7 @@ impl Workbench {
                 let element = in_view(height).then(|| self.list_row_selection(self.problems_marker_row(marker, related_collapsed, focused, cx), selected(row.clone()), is_focus(&row), focused).into_any_element());
                 rows.push((element, height, 2, selected(row)));
                 if !related_collapsed {
-                    for (index, (related, highlights)) in marker.related.iter().enumerate() {
+                    for &(index, related, ref highlights) in &marker.related {
                         let row = Row::Related(key.0.clone(), key.1, index);
                         let element = in_view(ROW_HEIGHT).then(|| self.list_row_selection(self.problems_related_row(&key, index, related, highlights, cx), selected(row.clone()), is_focus(&row), focused).into_any_element());
                         rows.push((element, ROW_HEIGHT, 3, selected(row)));
@@ -1374,6 +1376,29 @@ mod tests {
             let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap();
             assert!(text.contains(copied) && !text.contains("bad 1\"") && !text.contains("declared 1"), "{selector} {keys}: {text}");
         }
+    }
+
+    /// The filter hides related information without renumbering what it keeps: the row copies its own message.
+    #[gpui::test]
+    fn a_filtered_related_information_row_copies_its_own_message(cx: &mut gpui::TestAppContext) {
+        use crate::workbench::goto_symbol::tests::{open, run};
+        let (workbench, cx, _, _) = open(cx, "problems-filtered-related", "one\n");
+        workbench.update(cx, |workbench, cx| {
+            let resource = workbench.editors.active().unwrap().document().uri_string();
+            let related = |message: &str| json!({ "resource": { "scheme": "file", "path": "/w/other.ts" }, "message": message, "startLineNumber": 4, "startColumn": 2, "endLineNumber": 4, "endColumn": 5 });
+            let marker = json!({ "severity": ERROR, "message": "bad", "startLineNumber": 1, "startColumn": 1, "endLineNumber": 1, "endColumn": 2, "relatedInformation": [related("first location"), related("declared here")] });
+            workbench.diagnostics.service.change_one("test", &resource, &[marker], false);
+            workbench.problems.text = "declared".into();
+            cx.notify();
+        });
+        run(&workbench, cx, "workbench.actions.view.problems");
+        cx.update(|window, cx| drop(window.draw(cx)));
+        let bounds = cx.debug_bounds("problems-related-row").expect("the matching row is drawn");
+        cx.simulate_mouse_down(bounds.center(), gpui::MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(bounds.center(), gpui::MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+        run(&workbench, cx, "problems.action.copyRelatedInformationMessage");
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).unwrap(), "declared here");
     }
 
     /// listWidget.ts `style`: the focused tree outlines its focused row, not the selected ones; abstractTree.ts draws
